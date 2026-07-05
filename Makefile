@@ -11,7 +11,7 @@ test:
 	$(PYTEST) tests/ -v --tb=short
 
 verify:
-	lean Lean/Trace.lean
+	cd Lean && lake build VeriTool
 
 benchmark:
 	$(PYTHON) -m benchmark.report

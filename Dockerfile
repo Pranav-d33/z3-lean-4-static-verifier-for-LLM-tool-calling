@@ -9,10 +9,9 @@ RUN curl -sL -o /usr/local/bin/opa \
     https://github.com/open-policy-agent/opa/releases/download/v1.2.0/opa_linux_amd64_static && \
     chmod +x /usr/local/bin/opa
 
-# Install Lean 4.15.0
-RUN curl -sL \
-    https://github.com/leanprover/lean4/releases/download/v4.15.0/lean-4.15.0-linux-x86_64.tar.gz \
-    | tar xz -C /usr/local --strip-components=1
+# Install Lean 4 via elan
+RUN curl -sL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y
+ENV PATH="/root/.elan/bin:${PATH}"
 
 # Install VeriTool
 WORKDIR /app
