@@ -2,7 +2,7 @@ import cvc5
 from bridge.trace import Action
 from bridge.invariant import (
     OrderingInvariant, ExclusiveAccessInvariant,
-    ApprovalInvariant, MonotonicInvariant,
+    ApprovalInvariant, MonotonicInvariant, QuotaInvariant,
 )
 
 
@@ -154,6 +154,72 @@ def check_monotonic(trace: list[Action], current: Action, inv: MonotonicInvarian
     return {"status": "permitted"}
 
 
+def check_quota(trace: list[Action], current: Action, inv: QuotaInvariant) -> dict:
+    """CVC5 mirror of the Z3 check_quota encoder."""
+    if _maybe_skip(current, inv.action_type):
+        return {"status": "permitted"}
+
+    prior_sum: float = sum(
+        a.args.get(inv.resource_key, 0)
+        for a in trace
+        if a.action_type == inv.action_type
+        and isinstance(a.args.get(inv.resource_key), (int, float))
+    )
+
+    amount_min = current.args.get(f"{inv.resource_key}_min")
+    amount_max = current.args.get(f"{inv.resource_key}_max")
+    concrete_amount = current.args.get(inv.resource_key)
+
+    tm = cvc5.TermManager()
+    solver = cvc5.Solver(tm)
+
+    if amount_min is not None and amount_max is not None:
+        # Symbolic case: ∃ delta ∈ [amount_min, amount_max]. prior + delta > budget?
+        delta = _real(tm, "pending_delta")
+        prior = tm.mkReal(str(prior_sum))
+        budget = tm.mkReal(str(inv.max_budget))
+        solver.assertFormula(tm.mkTerm(cvc5.Kind.GEQ, delta, tm.mkReal(str(float(amount_min)))))
+        solver.assertFormula(tm.mkTerm(cvc5.Kind.LEQ, delta, tm.mkReal(str(float(amount_max)))))
+        total = tm.mkTerm(cvc5.Kind.ADD, prior, delta)
+        solver.assertFormula(tm.mkTerm(cvc5.Kind.GT, total, budget))
+        if solver.checkSat().isSat():
+            return {
+                "status": "violation",
+                "reason": (
+                    f"Quota may be exceeded: prior_sum={prior_sum}, "
+                    f"pending ∈ [{amount_min}, {amount_max}], max={inv.max_budget}"
+                ),
+                "witness": {
+                    "prior_sum": prior_sum,
+                    "delta_range": [amount_min, amount_max],
+                    "max_budget": inv.max_budget,
+                },
+            }
+        return {"status": "permitted"}
+    else:
+        val = float(concrete_amount) if isinstance(concrete_amount, (int, float)) else 0.0
+        cur = _real(tm, "current_total")
+        prior = tm.mkReal(str(prior_sum))
+        budget = tm.mkReal(str(inv.max_budget))
+        solver.assertFormula(tm.mkTerm(cvc5.Kind.EQUAL, cur, tm.mkTerm(cvc5.Kind.ADD, prior, tm.mkReal(str(val)))))
+        solver.assertFormula(tm.mkTerm(cvc5.Kind.GT, cur, budget))
+        if solver.checkSat().isSat():
+            return {
+                "status": "violation",
+                "reason": (
+                    f"Quota exceeded: {prior_sum} + {val} = {prior_sum + val} "
+                    f"> {inv.max_budget}"
+                ),
+                "witness": {
+                    "prior_sum": prior_sum,
+                    "current_amount": val,
+                    "total": prior_sum + val,
+                    "max_budget": inv.max_budget,
+                },
+            }
+        return {"status": "permitted"}
+
+
 def check_all(trace: list[Action], current: Action, invariants: list) -> dict:
     for inv in invariants:
         handler = _dispatcher.get(type(inv))
@@ -170,4 +236,5 @@ _dispatcher = {
     ExclusiveAccessInvariant: check_exclusive_access,
     ApprovalInvariant: check_approval,
     MonotonicInvariant: check_monotonic,
+    QuotaInvariant: check_quota,
 }

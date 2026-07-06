@@ -173,3 +173,42 @@ theorem monotonic_invariant_snoc (trace : List Action) (x : Action) (target : St
               exact hall y hy_mem hy_type_eq a_agent_symm
         · exact Or.inl hy_type_eq
     exact And.intro h_first h_rest
+
+-- ── Quota invariant ────────────────────────────────────────────────────────
+-- Tracks cumulative consumption across all agents and enforces a global cap.
+
+def total_consumed (trace : List Action) (target : String) : Nat :=
+  trace.foldl (fun acc a => if a.actionType == target then acc + a.value else acc) 0
+
+theorem total_consumed_nil (target : String) :
+    total_consumed [] target = 0 := by
+  simp [total_consumed]
+
+theorem total_consumed_snoc (trace : List Action) (x : Action) (target : String) :
+    total_consumed (trace ++ [x]) target =
+    total_consumed trace target + if x.actionType == target then x.value else 0 := by
+  simp only [total_consumed, List.foldl_append, List.foldl]
+
+def quota_invariant (trace : List Action) (target : String) (maxBudget : Nat) : Prop :=
+  total_consumed trace target ≤ maxBudget
+
+theorem quota_invariant_nil (target : String) (maxBudget : Nat) :
+    quota_invariant [] target maxBudget := by
+  simp [quota_invariant, total_consumed, List.foldl]
+
+theorem quota_invariant_snoc (trace : List Action) (x : Action)
+    (target : String) (maxBudget : Nat) :
+    quota_invariant trace target maxBudget →
+    (x.actionType ≠ target ∨ total_consumed trace target + x.value ≤ maxBudget) →
+    quota_invariant (trace ++ [x]) target maxBudget := by
+  intro h hcase
+  unfold quota_invariant
+  rw [total_consumed_snoc]
+  rcases hcase with (hneq | hle)
+  · have hf : (x.actionType == target) = false := by
+      exact beq_false_of_ne hneq
+    simp only [hf, ite_false, Nat.add_zero]
+    exact h
+  · by_cases hb : x.actionType == target
+    · simp only [hb, ite_true]; exact hle
+    · simp only [hb, ite_false, Nat.add_zero]; exact h

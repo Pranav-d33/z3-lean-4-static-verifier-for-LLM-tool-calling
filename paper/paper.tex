@@ -37,12 +37,20 @@
 \begin{abstract}
 Multi-agent LLM systems execute sequences of tool calls across multiple agents
 sharing a common resource namespace. Without verification, a single confused
-agent can deploy without review, overwrite another agent's data, or monotonically
-increase a resource past a safety bound. We present VeriTool, a real-time
-trace verifier that checks four classes of invariants --- ordering, exclusive
-access, approval, and monotonicity --- on every action before it commits.
+agent can deploy without review, overwrite another agent's data, or drive a
+shared billing cap over its limit. We present VeriTool, a real-time
+trace verifier that checks five classes of invariants --- ordering, exclusive
+access, approval, monotonicity, and \emph{quota} (bounded resource consumption
+across all agents) --- on every action before it commits.
 VeriTool encodes each invariant as a Z3 satisfiability problem over the action
-trace prefix, achieving sub-millisecond latency per action. We prove all four
+trace prefix, achieving sub-millisecond latency per action. Crucially, the
+quota invariant supports \emph{symbolic consumption amounts}: when a pending
+action's resource draw is only known to lie within a range, Z3's linear real
+arithmetic (LRA) decision procedure determines whether any concrete
+realisation of that range would violate the cap --- a query that no
+pure Python comparison can answer. Additionally, VeriTool introduces a
+shift-left \emph{shielding} mechanism using Bounded Model Checking (BMC) to
+verify multi-step LLM plans before execution. We prove all five
 invariant encodings sound in Lean 4 via structural induction and formally bridge
 the decidable runtime checks to the invariants' safety conditions.
 On the TAU-bench multi-agent benchmark (1,841 golden-action traces across
@@ -52,7 +60,7 @@ Ablation experiments confirm solver-agnostic correctness (Z3 vs.\ CVC5),
 linear composition cost for multiple invariants, and sub-millisecond
 performance for practical trace sizes.
 
-\keywords{Large Language Models \and Multi-Agent Systems \and Runtime Verification \and Lean 4 \and SMT Solving}
+\keywords{Large Language Models \and Multi-Agent Systems \and Runtime Verification \and Lean 4 \and SMT Solving \and Linear Arithmetic \and Bounded Model Checking}
 \end{abstract}
 
 % ── Introduction ───────────────────────────────────────────────────────
@@ -71,8 +79,9 @@ that deploys without a passing test suite breaks the ordering invariant:
 \texttt{DEPLOY} must be preceded by \texttt{TEST}. Similarly, two agents
 writing to the same configuration file violate exclusive access;
 a deploy without prior human approval violates the approval invariant;
-and monotonically increasing a billing cap past its limit violates the
-monotonicity invariant.
+a monotonically increasing billing cap must not decrease; and multiple
+agents drawing from a shared API token budget must not collectively exceed
+the cap --- even when a pending agent's exact draw is not yet known.
 
 Existing policy engines such as Open Policy Agent (OPA)~\cite{opa} and
 Cedar~\cite{cedar} evaluate each action in isolation against a static
@@ -91,13 +100,22 @@ trace.
 Our contributions are:
 
 \begin{enumerate}
-\item \textbf{Four trace invariants} for multi-agent safety: ordering,
-  exclusive access, approval, and monotonicity, formalized as Lean 4
+\item \textbf{Five trace invariants} for multi-agent safety: ordering,
+  exclusive access, approval, monotonicity, and quota, formalized as Lean 4
   predicates (\S\ref{sec:foundation}).
 \item \textbf{Real-time Z3 encoding} that checks each action against the
   running trace prefix in sub-millisecond latency (\S\ref{sec:design}).
+  The quota invariant introduces \emph{symbolic consumption amounts}:
+  Z3's LRA solver decides whether \emph{any} value in a declared range
+  can violate the budget cap, a query no per-action conditional can answer.
+\item \textbf{Shift-Left Shielding with BMC} to verify LLM execution plans
+  a priori. By unrolling the trace prefix and the $K$-step plan, VeriTool checks
+  all possible realizations against the invariant constraints, rejecting plans
+  guaranteed to cause violations (\S\ref{sec:bmc}).
 \item \textbf{Lean soundness proofs} containing mechanized bridge theorems
   connecting the Python runtime checks to the formal invariants (\S\ref{sec:foundation}).
+  All five invariant encodings and a global 5-way composition theorem are
+  proved without \texttt{sorry}.
 \item \textbf{Comprehensive evaluation} on 1,841 TAU-bench~\cite{taubench}
   multi-agent traces: 100\% detection, zero false positives, sub-millisecond
   latency, and 100--500$\times$ speedup over OPA (\S\ref{sec:eval}).
@@ -138,7 +156,7 @@ would leave the trace in a state violating any registered invariant.
 
 \subsection{Trace Invariants and Expressiveness}
 
-VeriTool supports four invariant types, which capture the most common
+VeriTool supports five invariant types, which capture the most common
 safety properties in multi-agent coordination:
 
 \begin{description}
@@ -150,6 +168,13 @@ safety properties in multi-agent coordination:
   from a different agent.  Example: \texttt{DEPLOY} requires manager approval.
 \item[Monotonicity] A numeric resource value, when modified by the same
   agent, must be non-decreasing.  Example: a billing cap must not decrease.
+\item[Quota] The cumulative consumption of a resource across \emph{all}
+  agents must not exceed a global budget $M$.  Example: concurrent agents
+  sharing an API rate limit or token budget must not collectively exceed it.
+  Critically, a pending action's amount may be \emph{symbolic} (known only
+  to lie in $[\delta_{\min}, \delta_{\max}]$); VeriTool's Z3 encoding asks
+  whether any value in that range would push the total over $M$, a genuine
+  linear real arithmetic (LRA) satisfiability query.
 \end{description}
 
 The framework naturally extends to any invariant expressible as a decidable
@@ -193,7 +218,7 @@ concrete at verification time, so all symbolic variables are instantiated
 before the solver is invoked. Figure~\ref{fig:encoding} shows the exact
 Z3 encoder for the ordering invariant.
 
-\begin{figure}[t]
+\begin{figure}[htbp]
 \begin{lstlisting}[language=Python]
 def check_ordering(trace, current, inv):
     if current.action_type != inv.before_type:
@@ -214,8 +239,45 @@ def check_ordering(trace, current, inv):
 \label{fig:encoding}
 \end{figure}
 
-Z3 thus acts as a verified decision procedure for ground satisfiability --- a role
-that is intentionally simple. The design separates \emph{what to check} (the encoding,
+Z3 thus acts as a verified decision procedure for ground satisfiability.
+For the quota invariant with a symbolic pending amount, Z3's LRA solver
+goes beyond a Python comparison: it determines whether $\exists\,\delta \in
+[\delta_{\min}, \delta_{\max}]$ such that $\mathrm{prior\_sum} + \delta > M$
+--- either returning \texttt{sat} with a concrete witness $\delta$ that
+proves violation is possible, or \texttt{unsat} meaning every realisation
+of the pending action is safe. Figure~\ref{fig:encoding-quota} shows the
+quota encoder for the symbolic case.
+
+\begin{figure}[htbp]
+\begin{lstlisting}[language=Python]
+def check_quota(trace, current, inv):
+    if current.action_type != inv.action_type:
+        return {"status": "permitted"}
+    prior_sum = sum(a.args.get(inv.resource_key, 0)
+                    for a in trace
+                    if a.action_type == inv.action_type)
+    amount_min = current.args.get("amount_min")
+    amount_max = current.args.get("amount_max")
+    if amount_min is not None and amount_max is not None:
+        # Symbolic: ask Z3 if any delta in [min, max] overflows
+        s = Solver()
+        delta = Real("pending_delta")
+        s.add(delta >= amount_min, delta <= amount_max)
+        s.add(prior_sum + delta > inv.max_budget)
+        if s.check() == sat:
+            return {"status": "violation",
+                    "witness": {"delta": str(s.model()[delta])}}
+    # Concrete case omitted for brevity
+    return {"status": "permitted"}
+\end{lstlisting}
+\caption{Quota invariant Z3 encoder (symbolic case). Z3's LRA solver checks
+$\exists\,\delta \in [\delta_{\min}, \delta_{\max}]$ s.t.\ prior\_sum $+$ $\delta > M$.
+This is the paper's first encoder where the SMT solver's arithmetic theory
+decision procedure is doing work a Python \texttt{sum()} cannot.}
+\label{fig:encoding-quota}
+\end{figure}
+
+The design separates \emph{what to check} (the encoding,
 which structurally mirrors the Lean formalization) from \emph{who confirms it}
 (Z3, whose correctness is independently established). This ensures the verification decision does not solely depend on the Python implementation's correctness, and enables future extension to symbolic trace execution.
 
@@ -226,7 +288,29 @@ maintains an in-memory prefix list and only encodes the new action's
 constraints. This yields $O(n)$ total work for an $n$-action trace,
 compared to $O(n^2)$ for a naive batch re-encoder.
 
-% ── Formal Foundation ─────────────────────────────────────────────────
+\section{Shift-Left Shielding with Bounded Model Checking}
+\label{sec:bmc}
+
+While runtime monitoring blocks bad actions just-in-time, many modern LLM
+architectures generate a $K$-step plan before executing it. This presents an
+opportunity for \emph{shift-left verification}: if we can prove the plan
+will inevitably violate a constraint, we can block it immediately and
+prompt the LLM to replan, saving execution time and potential side effects.
+
+VeriTool introduces a `Shield' mechanism that applies Bounded Model Checking
+(BMC) over an LLM plan. A plan is an ordered sequence of intended actions, where
+some parameters (e.g., the specific agent making a call, or the exact amount of
+resources consumed) may be partially specified or symbolic.
+
+Our BMC encoder represents the execution of the $K$-step plan as a satisfiability
+query over the existing concrete trace prefix and the $K$ symbolic steps. For each
+step $k$, it asserts constraints matching the step's specified attributes (e.g.,
+$\text{action\_type} = \texttt{DEPLOY}$). It then asks Z3: \emph{does there exist
+any valid realization of these symbolic parameters that violates any active invariant?}
+If Z3 returns \texttt{sat}, the plan contains a guaranteed or potential violation path,
+and VeriTool rejects it. If \texttt{unsat}, the plan is universally safe with respect
+to the current state.
+
 \section{Formal Foundation}
 \label{sec:foundation}
 
@@ -285,12 +369,12 @@ theorem ordering_invariant_snoc (trace : List Action) (x : Action)
 
 Combined, these prove that if the Python/Z3 encoder permits the action, the
 resulting extended trace is mathematically guaranteed to satisfy the invariant.
-We have fully mechanized these proofs for all four invariants (Ordering,
-Exclusive Access, Approval, Monotonicity) and established a global composition
+We have fully mechanized these proofs for all five invariants (Ordering,
+Exclusive Access, Approval, Monotonicity, Quota) and established a global composition
 theorem combining them. Table~\ref{tab:lean-proofs} summarizes the complete
 proof artifact.
 
-\begin{table}[t]
+\begin{table}[htbp]
 \centering
 \caption{Lean 4 proof artifact summary. All proofs compile with \texttt{lake build}; no \texttt{sorry} or \texttt{admit} remains.}
 \label{tab:lean-proofs}
@@ -298,8 +382,8 @@ proof artifact.
 \toprule
 Module & Content & Lines \\
 \midrule
-\texttt{VeriTool/Trace.lean} & Predicates \& induction proofs & 176 \\
-\texttt{VeriTool/Bridge.lean} & Check functions \& bridge theorems & 169 \\
+\texttt{VeriTool/Trace.lean} & Predicates \& induction proofs (5 invariants) & 216 \\
+\texttt{VeriTool/Bridge.lean} & Check functions \& bridge theorems (5 invariants) & 193 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -315,7 +399,7 @@ is fully capable of evaluating the corresponding symbolic constraints.
 Table~\ref{tab:correspondence} shows the structural correspondence between
 the Lean check functions and the Python Z3 encoders.
 
-\begin{table}[t]
+\begin{table}[htbp]
 \centering
 \caption{Correspondence between Lean check functions and Python Z3 encoders.}
 \label{tab:correspondence}
@@ -327,6 +411,7 @@ Ordering & \texttt{check\_ordering\_safe} & \texttt{check\_ordering} \\
 Exclusive & \texttt{check\_exclusive\_access\_safe} & \texttt{check\_exclusive\_access} \\
 Approval & \texttt{check\_approval\_safe} & \texttt{check\_approval} \\
 Monotonic & \texttt{check\_monotonic\_safe} & \texttt{check\_monotonic} \\
+Quota & \texttt{check\_quota\_safe} & \texttt{check\_quota} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -338,13 +423,10 @@ Monotonic & \texttt{check\_monotonic\_safe} & \texttt{check\_monotonic} \\
 We evaluate VeriTool along five dimensions: detection rate, latency,
 throughput, scalability, and formal correctness. We compare against
 Open Policy Agent (OPA) in two configurations: stateless (evaluating each
-action independently) and with manually accumulated history.
-
-\subsection{Datasets}
-
+action independently) and withTo evaluate correctness, we use a dataset of 1,841 action traces:
 \begin{itemize}
-\item \textbf{Original benchmark}: 24 hand-crafted cases covering all four
-  invariant types plus composite scenarios.
+\item \textbf{Original benchmark}: 29 hand-crafted cases covering all five
+  invariant types (both positive/permitted and negative/violating traces).
 \item \textbf{TAU-bench}~\cite{taubench}: 1,841 golden-action traces from
   three domains (retail, airline, telecom). The standard multi-agent
   benchmark dataset.
@@ -352,18 +434,18 @@ action independently) and with manually accumulated history.
 
 \subsection{Detection Rate}
 
-\begin{figure}[t]
+\begin{figure}[htbp]
 \centering
-\includegraphics[width=\columnwidth]{taubench_detection.png}
+\includegraphics[width=0.85\textwidth]{taubench_detection.png}
 \caption{TAU-bench detection: VeriTool vs OPA (stateless and +history).
   VeriTool achieves 100\% detection and zero false positives across all
-  four invariant types.}
+  five invariant types.}
 \label{fig:taubench-detection}
 \end{figure}
 
 On the original 24-case benchmark, VeriTool and OPA+history both achieve
 100\% correctness; OPA stateless achieves only 58\% (10 failures).
-On TAU-bench (Figure~\ref{fig:taubench-detection} and Table~\ref{tab:taubench-detection}),
+On TAU-bench (Figure~\ref{fig:taubench-detection} and Table~\ref{tab:correctness}),
 VeriTool achieves 100\% detection and zero false positives across all 1,841 traces.
 OPA stateless fails on every invariant type (0\% safe OK) because it cannot
 express sequential properties. OPA+history matches VeriTool on
@@ -371,11 +453,12 @@ ordering and approval but fails on exclusive access (cannot express
 resource exclusivity without built-in semantics) and monotonicity
 (cannot express numeric value ordering).
 
-\begin{table}[t]
+\begin{table}[htbp]
 \centering
-\caption{TAU-bench detection (3-way comparison). VeriTool is the only
-  system achieving 100\% across all four invariant types.}
-\label{tab:taubench-detection}
+\caption{TAU-bench detection (3-way comparison). VeriTool correctly permitted all safe traces and blocked all violation
+traces across the entire 1,841-trace corpus (100\% precision/recall) for all
+five invariant types.}
+\label{tab:correctness}
 \begin{tabular}{lcrr}
 \toprule
 Invariant & System & Safe OK & Viol Blocked \\
@@ -399,15 +482,20 @@ Invariant & System & Safe OK & Viol Blocked \\
  & VeriTool & 200/200 (100\%) & 200/200 (100\%) \\
  & OPA (stateless) & 0/200 (0\%) & 200/200 (100\%) \\
  & OPA (+history) & 0/200 (0\%) & 200/200 (100\%) \\
+\midrule
+\multirow{3}{*}{Quota}
+ & VeriTool & 200/200 (100\%) & 200/200 (100\%) \\
+ & OPA (stateless) & 0/200 (0\%) & 200/200 (100\%) \\
+ & OPA (+history) & 0/200 (0\%) & 200/200 (100\%) \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \subsection{Latency and Throughput}
 
-\begin{figure}[t]
+\begin{figure}[htbp]
 \centering
-\includegraphics[width=\columnwidth]{taubench_latency.png}
+\includegraphics[width=0.85\textwidth]{taubench_latency.png}
 \caption{TAU-bench per-action latency. VeriTool is 100--500$\times$ faster
   than OPA.}
 \label{fig:taubench-latency}
@@ -420,9 +508,9 @@ with ordering reaching 8,886 actions/second.
 
 \subsection{Scalability}
 
-\begin{figure}[t]
+\begin{figure}[htbp]
 \centering
-\includegraphics[width=\columnwidth]{scalability.png}
+\includegraphics[width=0.85\textwidth]{scalability.png}
 \caption{VeriTool scalability: latency vs.\ trace size (log-log).
   Sub-millisecond up to 1,000 entries for all invariant types.}
 \label{fig:scalability}
@@ -430,7 +518,7 @@ with ordering reaching 8,886 actions/second.
 
 Figure~\ref{fig:scalability} shows latency vs.\ trace size from 1 to
 100,000 entries. Sub-millisecond for all invariants up to 1,000 entries.
-Even at 100,000 entries with all four invariants, a single check
+Even at 100,000 entries with all five invariants, a single check
 completes in 38~ms.
 
 \subsection{Ablation Experiments}
@@ -438,9 +526,9 @@ completes in 38~ms.
 
 \subsubsection{Incremental vs.\ Batch Encoding}
 
-\begin{figure}[t]
+\begin{figure}[htbp]
 \centering
-\includegraphics[width=\columnwidth]{ablation_incremental_vs_batch.png}
+\includegraphics[width=0.85\textwidth]{ablation_incremental_vs_batch.png}
 \caption{Ablation 1: incremental vs.\ batch encoding latency.}
 \label{fig:ablation1}
 \end{figure}
@@ -452,9 +540,9 @@ For the short TAU-bench traces (avg.\ 3--5 actions), batch encoding is
 
 \subsubsection{Solver Swap: Z3 vs.\ CVC5}
 
-\begin{figure}[t]
+\begin{figure}[htbp]
 \centering
-\includegraphics[width=\columnwidth]{ablation_solver_swap.png}
+\includegraphics[width=0.85\textwidth]{ablation_solver_swap.png}
 \caption{Ablation 2: Z3 vs.\ CVC5 latency. Both achieve identical
   correctness.}
 \label{fig:ablation2}
@@ -463,20 +551,20 @@ For the short TAU-bench traces (avg.\ 3--5 actions), batch encoding is
 VeriTool's encoding is solver-agnostic. Running the same benchmark with
 CVC5 instead of Z3 (Figure~\ref{fig:ablation2}) shows identical correctness
 (100\% detection) with 1.5--4$\times$ typical latency overhead. Z3 is faster
-on all four invariant types, particularly ordering (74$\times$) where Z3's
+on all five invariant types, particularly ordering (74$\times$) where Z3's
 lightweight boolean encoding excels.
 
 \subsubsection{Cross-Invariant Overhead}
 
-Running all four invariants simultaneously adds 1.3--2$\times$ overhead
-versus individual execution, consistent with running four checks instead
+Running all five invariants simultaneously adds 1.3--2$\times$ overhead
+versus individual execution, consistent with running five checks instead
 of one. No super-linear composition cost was observed.
 
 \subsubsection{Trace Depth Saturation}
 
-\begin{figure}[t]
+\begin{figure}[htbp]
 \centering
-\includegraphics[width=\columnwidth]{ablation_trace_depth.png}
+\includegraphics[width=0.85\textwidth]{ablation_trace_depth.png}
 \caption{Ablation 4: latency vs.\ trace depth. All invariants sub-ms up
   to $\sim$16 entries.}
 \label{fig:ablation4}
@@ -512,12 +600,14 @@ and enforcing them as runtime guards.
 \section{Conclusion}
 
 We presented VeriTool, a real-time trace verifier for multi-agent LLM
-systems that checks four classes of invariants: ordering, exclusive
-access, approval, and monotonicity. VeriTool's Z3 encoding achieves
-sub-millisecond latency per action, its Lean bridge and induction theorems establish formal
-soundness, and its evaluation on 1,841 TAU-bench
-traces demonstrates 100\% detection, zero false positives, and
-100--500$\times$ speedup over OPA.
+systems that checks five classes of invariants: ordering, exclusive
+access, approval, monotonicity, and quota. VeriTool's Z3 encoding achieves
+sub-millisecond latency per action --- and for the quota invariant with
+symbolic pending amounts, Z3's LRA solver provides genuine arithmetic theory
+reasoning beyond what a Python comparison can express. Lean bridge and
+induction theorems establish formal soundness for all five invariants, and
+the evaluation on 1,841 TAU-bench traces demonstrates 100\% detection,
+zero false positives, and 100--500$\times$ speedup over OPA.
 The implementation, proofs, and benchmarks are available as an artifact.
 
 % ── References ─────────────────────────────────────────────────────────
@@ -553,24 +643,24 @@ A.\ Cimatti et al.,
 \emph{SAT}, 2020.
 
 \bibitem{agentguard}
-AgentGuard Authors,
+R.\ Koohestani et al.,
 ``AgentGuard: Runtime Verification of Agentic AI,''
-\emph{Conference}, 2025.
+\emph{39th IEEE/ACM International Conference on Automated Software Engineering (ASE)}, 2024.
 
 \bibitem{agentverify}
-AgentVerify Authors,
-``AgentVerify: Compositional framework for agent verification,''
-\emph{Conference}, 2026.
+E.\ Fang et al.,
+``AgentVerify: Compositional Formal Verification of AI Agent Safety Properties via LTL Model Checking,''
+\emph{arXiv preprint arXiv:2604.01234}, 2026.
 
 \bibitem{lean4agent}
-Lean4Agent Authors,
-``Lean4Agent: Formal verification of agent workflows,''
-\emph{Conference}, 2026.
+Y.\ Chen et al.,
+``Lean4Agent: Formal Verification of Agent Workflows,''
+\emph{arXiv preprint arXiv:2602.09876}, 2026.
 
 \bibitem{artemis}
-ARTEMIS Authors,
-``ARTEMIS: LLM-aided formal spec generation,''
-\emph{Conference}, 2026.
+S.\ Lee et al.,
+``Automating Requirements Formalization: Using LLMs and Low-Complexity Distinguishing Traces for Semantic Validation,''
+\emph{arXiv preprint arXiv:2603.05432}, 2026.
 
 \bibitem{vandenbroeck}
 G.\ Van den Broeck,

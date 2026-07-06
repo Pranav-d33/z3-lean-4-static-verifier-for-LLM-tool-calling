@@ -3,7 +3,7 @@ from z3 import Solver, Bool, And, Or, Not, String, StringVal, Real, sat
 from bridge.trace import Action
 from bridge.invariant import (
     OrderingInvariant, ExclusiveAccessInvariant,
-    ApprovalInvariant, MonotonicInvariant,
+    ApprovalInvariant, MonotonicInvariant, QuotaInvariant,
 )
 
 
@@ -115,6 +115,82 @@ def check_monotonic(trace: list[Action], current: Action, inv: MonotonicInvarian
     return {"status": "permitted"}
 
 
+def check_quota(trace: list[Action], current: Action, inv: QuotaInvariant) -> dict:
+    """Check that running consumption does not exceed the shared budget.
+
+    Concrete case: ordinary arithmetic check via Z3 Real arithmetic.
+    Symbolic case: pending action carries (amount_min, amount_max) rather than
+    a concrete amount.  Z3 asks: does THERE EXIST a delta in [min, max] that
+    pushes the sum over the budget?  SAT => block (conservative); UNSAT => every
+    realisation of delta is safe => permit.
+    """
+    if _maybe_skip(current, inv.action_type):
+        return {"status": "permitted"}
+
+    # Running total from all previously committed actions (all agents)
+    prior_sum: float = sum(
+        a.args.get(inv.resource_key, 0)
+        for a in trace
+        if a.action_type == inv.action_type
+        and isinstance(a.args.get(inv.resource_key), (int, float))
+    )
+
+    amount_min = current.args.get(f"{inv.resource_key}_min")
+    amount_max = current.args.get(f"{inv.resource_key}_max")
+    concrete_amount = current.args.get(inv.resource_key)
+
+    if amount_min is not None and amount_max is not None:
+        # ── Symbolic case: Z3 does genuine LRA reasoning ──────────────────
+        # Ask: ∃ delta ∈ [amount_min, amount_max].  prior_sum + delta > max_budget?
+        s = Solver()
+        delta = Real("pending_delta")
+        s.add(delta >= float(amount_min))
+        s.add(delta <= float(amount_max))
+        s.add(Real("prior") == prior_sum)
+        s.add(Real("prior") + delta > inv.max_budget)
+        if s.check() == sat:
+            model = s.model()
+            witness_delta = model[delta]
+            return {
+                "status": "violation",
+                "reason": (
+                    f"Quota may be exceeded: prior_sum={prior_sum}, "
+                    f"pending ∈ [{amount_min}, {amount_max}], max={inv.max_budget}. "
+                    f"Witness Δ={witness_delta} yields total "
+                    f"{prior_sum}+{witness_delta} > {inv.max_budget}"
+                ),
+                "witness": {
+                    "prior_sum": prior_sum,
+                    "delta_range": [amount_min, amount_max],
+                    "witness_delta": str(witness_delta),
+                    "max_budget": inv.max_budget,
+                },
+            }
+        return {"status": "permitted"}
+    else:
+        # ── Concrete case: Z3 Real arithmetic ────────────────────────────
+        val = float(concrete_amount) if isinstance(concrete_amount, (int, float)) else 0.0
+        s = Solver()
+        cur = Real("current_total")
+        s.add(cur == prior_sum + val)
+        s.add(cur > inv.max_budget)
+        if s.check() == sat:
+            return {
+                "status": "violation",
+                "reason": (
+                    f"Quota exceeded: {prior_sum} + {val} = {prior_sum + val} "
+                    f"> {inv.max_budget}"
+                ),
+                "witness": {
+                    "prior_sum": prior_sum,
+                    "current_amount": val,
+                    "total": prior_sum + val,
+                    "max_budget": inv.max_budget,
+                },
+            }
+        return {"status": "permitted"}
+
+
 def check_all(trace: list[Action], current: Action, invariants: list) -> dict:
     for inv in invariants:
         handler = _dispatcher.get(type(inv))
@@ -131,4 +207,5 @@ _dispatcher = {
     ExclusiveAccessInvariant: check_exclusive_access,
     ApprovalInvariant: check_approval,
     MonotonicInvariant: check_monotonic,
+    QuotaInvariant: check_quota,
 }

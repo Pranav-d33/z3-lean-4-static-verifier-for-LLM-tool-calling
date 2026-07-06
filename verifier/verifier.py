@@ -5,7 +5,7 @@ from typing import Any, Callable
 from bridge.trace import Action
 from bridge.invariant import (
     OrderingInvariant, ExclusiveAccessInvariant,
-    ApprovalInvariant, MonotonicInvariant,
+    ApprovalInvariant, MonotonicInvariant, QuotaInvariant,
 )
 from bridge.z3_encoder import check_all
 from config import VERIFICATION_TIMEOUT_MS

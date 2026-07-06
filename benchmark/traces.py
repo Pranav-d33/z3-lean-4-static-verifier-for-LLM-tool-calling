@@ -1,6 +1,6 @@
 from bridge.invariant import (
     OrderingInvariant, ExclusiveAccessInvariant,
-    ApprovalInvariant, MonotonicInvariant,
+    ApprovalInvariant, MonotonicInvariant, QuotaInvariant,
 )
 
 scenarios = [
@@ -206,12 +206,68 @@ scenarios = [
         ],
     },
     {
+        "name": "concurrent_quota",
+        "invariants": [QuotaInvariant("CONSUME", max_budget=100)],
+        "opa_limit": (
+            "OPA can sum numeric fields with external accumulator logic, but cannot "
+            "reason over symbolic/unknown consumption amounts.  VeriTool's Z3 LRA "
+            "encoding asks: does there EXIST a pending delta in [min, max] that "
+            "violates the budget?  This is a genuine SMT theory query OPA cannot express."
+        ),
+        "cases": [
+            {
+                "name": "single_agent_within_budget",
+                "trace": [
+                    ("alice", "consume", "CONSUME", {"amount": 30}),
+                    ("alice", "consume", "CONSUME", {"amount": 30}),
+                    ("alice", "consume", "CONSUME", {"amount": 30}),
+                ],
+                "expect": "permitted",
+            },
+            {
+                "name": "two_agents_overflow",
+                "trace": [
+                    ("alice", "consume", "CONSUME", {"amount": 60}),
+                    ("bob", "consume", "CONSUME", {"amount": 50}),
+                ],
+                "expect": "blocked",
+            },
+            {
+                "name": "exact_boundary",
+                "trace": [
+                    ("alice", "consume", "CONSUME", {"amount": 50}),
+                    ("bob", "consume", "CONSUME", {"amount": 50}),
+                ],
+                "expect": "permitted",
+            },
+            {
+                "name": "symbolic_safe",
+                "trace": [
+                    ("alice", "consume", "CONSUME", {"amount": 50}),
+                    # Symbolic: amount ∈ [5, 20] => max total 70 ≤ 100
+                    ("bob", "consume", "CONSUME", {"amount_min": 5, "amount_max": 20}),
+                ],
+                "expect": "permitted",
+            },
+            {
+                "name": "symbolic_violating",
+                "trace": [
+                    ("alice", "consume", "CONSUME", {"amount": 80}),
+                    # Symbolic: amount ∈ [10, 30] => values 21..30 push total > 100
+                    ("bob", "consume", "CONSUME", {"amount_min": 10, "amount_max": 30}),
+                ],
+                "expect": "blocked",
+            },
+        ],
+    },
+    {
         "name": "empty_trace",
         "invariants": [
             OrderingInvariant("DEPLOY", ["BUILD"]),
             ExclusiveAccessInvariant("WRITE"),
             ApprovalInvariant("DEPLOY", "APPROVE"),
             MonotonicInvariant("SPEND"),
+            QuotaInvariant("CONSUME", max_budget=1000),
         ],
         "opa_limit": "Base case — vacuously safe in any system, but VeriTool's Lean theorems prove this formally.",
         "cases": [

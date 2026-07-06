@@ -9,7 +9,7 @@ import statistics
 from verifier.verifier import Verifier
 from bridge.invariant import (
     OrderingInvariant, ExclusiveAccessInvariant,
-    ApprovalInvariant, MonotonicInvariant,
+    ApprovalInvariant, MonotonicInvariant, QuotaInvariant,
 )
 
 TRACE_SIZES = [0, 1, 10, 100, 1000]
@@ -157,6 +157,56 @@ def bench_composite(sizes):
     return results
 
 
+def bench_quota(sizes):
+    """Quota invariant: concrete and symbolic delta paths."""
+    results_concrete = []
+    results_symbolic = []
+    for size in sizes:
+        lat_concrete = []
+        lat_symbolic = []
+        for _ in range(TRIALS):
+            # Concrete path: prior sum is size*1 units, check adding 1 more
+            v = Verifier()
+            v.register_tool("consume", action_type="CONSUME")
+            v.add_invariant(QuotaInvariant("CONSUME", max_budget=size * 2 + 100))
+            _make_trace(v, size, "CONSUME", agent="alice")
+            # Patch: make trace entries have proper amount in args
+            for a in v.trace:
+                object.__setattr__(a, "args", {"amount": 1})
+            fn = v.wrap(lambda **kw: None, tool_name="consume")
+            start = time.perf_counter()
+            fn(amount=1)  # concrete, permitted
+            lat_concrete.append((time.perf_counter() - start) * 1_000_000)
+
+            # Symbolic path: Z3 checks \exists delta in [0, 1] safe
+            v2 = Verifier()
+            v2.register_tool("consume", action_type="CONSUME")
+            v2.add_invariant(QuotaInvariant("CONSUME", max_budget=size * 2 + 100))
+            _make_trace(v2, size, "CONSUME", agent="alice")
+            for a in v2.trace:
+                object.__setattr__(a, "args", {"amount": 1})
+            fn2 = v2.wrap(lambda **kw: None, tool_name="consume")
+            start = time.perf_counter()
+            fn2(amount_min=0, amount_max=1)  # symbolic, permitted
+            lat_symbolic.append((time.perf_counter() - start) * 1_000_000)
+
+        results_concrete.append({
+            "trace_size": size,
+            "mean_us": statistics.mean(lat_concrete),
+            "stdev_us": statistics.stdev(lat_concrete) if len(lat_concrete) > 1 else 0,
+            "min_us": min(lat_concrete),
+            "max_us": max(lat_concrete),
+        })
+        results_symbolic.append({
+            "trace_size": size,
+            "mean_us": statistics.mean(lat_symbolic),
+            "stdev_us": statistics.stdev(lat_symbolic) if len(lat_symbolic) > 1 else 0,
+            "min_us": min(lat_symbolic),
+            "max_us": max(lat_symbolic),
+        })
+    return results_concrete, results_symbolic
+
+
 def print_table(name, results):
     print(f"\n## {name}")
     print(f"| Trace size | Mean (μs) | Stdev (μs) | Min (μs) | Max (μs) |")
@@ -173,7 +223,7 @@ def print_table(name, results):
 
 if __name__ == "__main__":
     print("# VeriTool Scalability Benchmark\n")
-    print(f"_Invariant types: ordering, exclusive_access, approval, monotonic, composite (all 4)_")
+    print(f"_Invariant types: ordering, exclusive_access, approval, monotonic, quota (concrete+symbolic), composite (all 5)_")
     print(f"_Trace sizes: {TRACE_SIZES}_")
     print(f"_Trials per cell: {TRIALS}_\n")
 
@@ -186,3 +236,8 @@ if __name__ == "__main__":
     ]:
         results = fn(TRACE_SIZES)
         print_table(name, results)
+
+    print("\n## QuotaInvariant (concrete path)")
+    concrete, symbolic = bench_quota(TRACE_SIZES)
+    print_table("QuotaInvariant (concrete)", concrete)
+    print_table("QuotaInvariant (symbolic delta)", symbolic)

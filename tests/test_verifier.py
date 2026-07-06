@@ -1,7 +1,7 @@
 from verifier.verifier import Verifier
 from bridge.invariant import (
     OrderingInvariant, ExclusiveAccessInvariant,
-    ApprovalInvariant, MonotonicInvariant,
+    ApprovalInvariant, MonotonicInvariant, QuotaInvariant,
 )
 
 
@@ -188,3 +188,85 @@ class TestGenericWrap:
         safe = v.wrap(lambda: "ok", tool_name="safe")
         result = safe()
         assert result["status"] == "blocked"  # INIT not present
+
+
+class TestQuota:
+    def test_within_budget_concrete(self):
+        v = Verifier()
+        v.register_tool("consume", action_type="CONSUME")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
+        fn = v.wrap(lambda **kw: "ok", tool_name="consume")
+        assert fn(amount=30) == "ok"
+        assert fn(amount=30) == "ok"
+        assert fn(amount=30) == "ok"  # total=90 ≤ 100
+
+    def test_exceeds_budget_concrete(self):
+        v = Verifier()
+        v.register_tool("consume", action_type="CONSUME")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
+        fn = v.wrap(lambda **kw: "ok", tool_name="consume")
+        assert fn(amount=60) == "ok"
+        result = fn(amount=50)  # 60+50=110 > 100
+        assert result["status"] == "blocked"
+        assert "Quota exceeded" in result["reason"]
+
+    def test_exact_budget_permitted(self):
+        v = Verifier()
+        v.register_tool("consume", action_type="CONSUME")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
+        fn = v.wrap(lambda **kw: "ok", tool_name="consume")
+        assert fn(amount=50) == "ok"
+        assert fn(amount=50) == "ok"  # exactly 100 = not > 100
+
+    def test_symbolic_delta_partially_violating(self):
+        """Z3 finds a witness in [min, max] that overflows the budget."""
+        v = Verifier()
+        v.register_tool("consume", action_type="CONSUME")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
+        fn = v.wrap(lambda **kw: "ok", tool_name="consume")
+        assert fn(amount=80) == "ok"
+        # delta ∈ [10, 30]: values 21..30 push total over 100 => block
+        result = fn(amount_min=10, amount_max=30)
+        assert result["status"] == "blocked"
+        assert "Witness" in result["reason"]
+        assert "prior_sum" in result["witness"]
+        assert "witness_delta" in result["witness"]
+
+    def test_symbolic_delta_fully_safe(self):
+        """No value in [min, max] overflows => permitted."""
+        v = Verifier()
+        v.register_tool("consume", action_type="CONSUME")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
+        fn = v.wrap(lambda **kw: "ok", tool_name="consume")
+        assert fn(amount=50) == "ok"
+        result = fn(amount_min=5, amount_max=20)  # max total=50+20=70 ≤ 100
+        assert result == "ok"
+
+    def test_multi_agent_shared_budget(self):
+        """Quota is global across all agents."""
+        v = Verifier()
+        v.register_tool("consume", action_type="CONSUME")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
+        fn = v.wrap(lambda **kw: "ok", tool_name="consume")
+        v.agent_name = "alice"
+        assert fn(amount=60) == "ok"  # alice consumes 60
+        v.agent_name = "bob"
+        result = fn(amount=50)  # bob wants 50, but 60+50=110 > 100
+        assert result["status"] == "blocked"
+
+    def test_multi_agent_within_shared_budget(self):
+        v = Verifier()
+        v.register_tool("consume", action_type="CONSUME")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
+        fn = v.wrap(lambda **kw: "ok", tool_name="consume")
+        v.agent_name = "alice"
+        assert fn(amount=40) == "ok"
+        v.agent_name = "bob"
+        assert fn(amount=40) == "ok"  # total=80 ≤ 100
+
+    def test_non_matching_action_skipped(self):
+        v = Verifier()
+        v.register_tool("ping", action_type="PING")
+        v.add_invariant(QuotaInvariant("CONSUME", max_budget=10))
+        fn = v.wrap(lambda **kw: "ok", tool_name="ping")
+        assert fn(amount=999) == "ok"  # PING != CONSUME, skipped

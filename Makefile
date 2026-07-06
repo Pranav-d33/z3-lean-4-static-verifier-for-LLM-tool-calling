@@ -9,6 +9,7 @@ ABLATION_PYTHON = PYTHONPATH=".:$(TAUBENCH_PATH)/.." $(PYTHON)
 
 test:
 	$(PYTEST) tests/ -v --tb=short
+	PYTHONPATH="." $(PYTHON) benchmark/adversarial_plans.py
 
 verify:
 	cd Lean && lake build VeriTool

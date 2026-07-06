@@ -140,29 +140,53 @@ theorem check_monotonic_safe_correct (trace : List Action) (x : Action)
         contradiction
       · exact of_decide_eq_true h_a_val
 
+def check_quota_safe (trace : List Action) (x : Action)
+    (target : String) (maxBudget : Nat) : Bool :=
+  x.actionType != target ||
+  decide (total_consumed trace target + x.value ≤ maxBudget)
+
+theorem check_quota_safe_correct (trace : List Action) (x : Action)
+    (target : String) (maxBudget : Nat) :
+    check_quota_safe trace x target maxBudget = true →
+    (x.actionType ≠ target ∨ total_consumed trace target + x.value ≤ maxBudget) := by
+  intro h
+  unfold check_quota_safe at h
+  rw [Bool.or_eq_true] at h
+  rcases h with h_neq | h_le
+  · left
+    intro h_eq
+    rw [h_eq] at h_neq
+    simp at h_neq
+  · right
+    exact of_decide_eq_true h_le
+
 theorem check_all_sound (trace : List Action) (x : Action)
-    (target : String) (prereqs : List String) (approver : String) :
+    (target : String) (prereqs : List String) (approver : String) (maxBudget : Nat) :
     ordering_invariant trace target prereqs →
     exclusive_access_invariant trace target →
     approval_invariant trace target approver →
     monotonic_invariant trace target →
+    quota_invariant trace target maxBudget →
     check_ordering_safe trace x target prereqs = true →
     check_exclusive_access_safe trace x target = true →
     check_approval_safe trace x target approver = true →
     check_monotonic_safe trace x target = true →
+    check_quota_safe trace x target maxBudget = true →
     ordering_invariant (trace ++ [x]) target prereqs ∧
     exclusive_access_invariant (trace ++ [x]) target ∧
     approval_invariant (trace ++ [x]) target approver ∧
-    monotonic_invariant (trace ++ [x]) target := by
-  intro h_ord h_exc h_app h_mon h_ord_safe h_exc_safe h_app_safe h_mon_safe
-  constructor
+    monotonic_invariant (trace ++ [x]) target ∧
+    quota_invariant (trace ++ [x]) target maxBudget := by
+  intro h_ord h_exc h_app h_mon h_quo
+        h_ord_safe h_exc_safe h_app_safe h_mon_safe h_quo_safe
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · apply ordering_invariant_snoc _ _ _ _ h_ord
     exact check_ordering_safe_correct _ _ _ _ h_ord_safe
-  constructor
   · apply exclusive_access_invariant_snoc _ _ _ h_exc
     exact check_exclusive_access_safe_correct _ _ _ h_exc_safe
-  constructor
   · apply approval_invariant_snoc _ _ _ _ h_app
     exact check_approval_safe_correct _ _ _ _ h_app_safe
   · apply monotonic_invariant_snoc _ _ _ h_mon
     exact check_monotonic_safe_correct _ _ _ h_mon_safe
+  · apply quota_invariant_snoc _ _ _ _ h_quo
+    exact check_quota_safe_correct _ _ _ _ h_quo_safe
