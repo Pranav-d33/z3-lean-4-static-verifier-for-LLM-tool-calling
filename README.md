@@ -27,7 +27,7 @@ Tool Call → Verifier.wrap() → Z3 encodes all 4 invariants as SMT constraints
                                                                               Z3 encoding ⊧ invariant semantics
 ```
 
-Four invariant types, all encoded as Z3 satisfiability queries:
+Five invariant types, all encoded as Z3 satisfiability queries:
 
 | Invariant | Checks |
 |-----------|--------|
@@ -35,6 +35,7 @@ Four invariant types, all encoded as Z3 satisfiability queries:
 | `ExclusiveAccessInvariant("WRITE")` | No two agents concurrently WRITE to the same resource |
 | `ApprovalInvariant("DEPLOY", "APPROVE")` | DEPLOY requires prior APPROVE by a different agent |
 | `MonotonicInvariant("SPEND", resource_key="value")` | Values can only increase (per-agent, per-resource) |
+| `QuotaInvariant("CONSUME", max_budget=100)` | Total consumption must stay within a global budget |
 
 Each check creates a `z3.Solver`, encodes the violation condition as a SAT query, and returns a counterexample model on violation. This uniform SMT pipeline enables formal soundness proofs in Lean.
 
@@ -50,21 +51,25 @@ Z3 encodes the accumulated action trace and invariants as SMT constraints. Lean 
 
 ```python
 from verifier.verifier import Verifier
-from bridge.invariant import OrderingInvariant, ExclusiveAccessInvariant
+from bridge.invariant import OrderingInvariant, ExclusiveAccessInvariant, QuotaInvariant
 
 v = Verifier(agent_name="ci-bot")
 v.register_tool("deploy", action_type="DEPLOY", resource_fn=lambda a: a.get("env"))
 v.register_tool("build", action_type="BUILD")
 v.register_tool("test", action_type="TEST")
+v.register_tool("consume", action_type="CONSUME")
 v.add_invariant(OrderingInvariant("DEPLOY", ["BUILD", "TEST"]))
 v.add_invariant(ExclusiveAccessInvariant("DEPLOY"))
+v.add_invariant(QuotaInvariant("CONSUME", max_budget=100))
 
 deploy = v.wrap(deploy_to_production)
 build  = v.wrap(run_build)
 test   = v.wrap(run_tests)
+consume = v.wrap(consume_resource)
 
 assert build() == ...
 assert test() == ...
+assert consume(amount=40) == ...  # only permitted while total stays within budget
 assert deploy(env="prod") == ...  # only permitted if BUILD + TEST completed
 
 v.reset()  # clear trace for a new session
@@ -75,7 +80,7 @@ v.reset()  # clear trace for a new session
 ```
 bridge/          # Action trace model + invariant types + Z3 encoding
 verifier/        # Generic Verifier with wrap()
-Lean/Trace.lean  # Soundness proofs for invariant encoding (3 invariants proved)
+Lean/Trace.lean  # Soundness proofs for invariant encoding (5 invariants proved)
 policy_store/    # Versioned policy store + audit trail
 tests/           # pytest suite
 benchmark/       # Scalability, throughput, 3-way OPA comparison
@@ -116,11 +121,13 @@ All invariants remain sub-millisecond up to 1000-trace entries. Per-check latenc
 
 ### Formal Soundness
 
-Three of four invariant types are proved correct in Lean via structural induction:
+All five invariant types are proved correct in Lean via structural induction:
 
 - `ordering_invariant` — nil/snoc theorems
 - `exclusive_access_invariant` — nil/snoc theorems
 - `approval_invariant` — nil/snoc theorems
+- `monotonic_invariant` — nil/snoc theorems
+- `quota_invariant` — nil/snoc theorems
 
 Each theorem's `hcase` (safety condition) corresponds exactly to the Z3 encoder's violation check.
 
